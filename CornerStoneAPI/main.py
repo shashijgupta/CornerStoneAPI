@@ -1,3 +1,4 @@
+import logging
 import requests
 from typing import Tuple
 import CornerStoneAPI.utils as utils
@@ -7,7 +8,12 @@ from pytz import timezone
 import json
 from fastapi import APIRouter, HTTPException
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+# Seconds to wait for ServiceTitan responses before giving up
+REQUEST_TIMEOUT = 30
 
 # Configuration for authentication
 AUTH_URL_INT = "https://auth-integration.servicetitan.io/connect/token"
@@ -25,14 +31,27 @@ async def get_access_token():
             AUTH_URL,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             data={"grant_type": "client_credentials", "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+            timeout=REQUEST_TIMEOUT,
         )
-        if response.status_code == 200:
-            token_data = response.json()
-            return token_data.get("access_token")
-        else:
-            raise HTTPException(status_code=response.status_code, detail=f"Authentication failed: {response.text}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get access token: {str(e)}")
+    except requests.RequestException as e:
+        logger.exception("Authentication request to ServiceTitan failed")
+        raise HTTPException(status_code=502, detail=f"Failed to reach authentication service: {e}") from e
+
+    if response.status_code != 200:
+        logger.error("Authentication failed with status %s: %s", response.status_code, response.text)
+        raise HTTPException(status_code=response.status_code, detail=f"Authentication failed: {response.text}")
+
+    try:
+        token_data = response.json()
+    except ValueError as e:
+        logger.exception("Authentication response was not valid JSON: %s", response.text)
+        raise HTTPException(status_code=502, detail="Authentication service returned a malformed response") from e
+
+    access_token = token_data.get("access_token")
+    if not access_token:
+        logger.error("Authentication response did not contain an access token: %s", token_data)
+        raise HTTPException(status_code=502, detail="Authentication service did not return an access token")
+    return access_token
 
 
 # Create new customer in system: https://developer.servicetitan.io/api-details/#api=tenant-crm-v2&operation=Customers_Create&definition=Crm.V2.Customers.CustomerAddress
@@ -59,18 +78,29 @@ async def create_customer(customer: utils.CustomerCreateRequest) -> Tuple[str, s
         payload = customer.model_dump(by_alias=True)
         payload["locations"] = [payload["locations"]]
         payload["address"] = customer.locations.address.model_dump()
-        response = requests.post(url, headers=headers, json=payload)
-        if response.status_code == 200:
-            data = response.json()
-            customer_id = data.get("id")
-            location_id = data.get("locations")[0].get("id")
-            return (customer_id, location_id)
+        response = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+    except requests.RequestException as e:
+        logger.exception("Create customer request to ServiceTitan failed")
+        raise HTTPException(status_code=502, detail=f"Request error: {e}") from e
+
+    if response.status_code != 200:
+        logger.error("Create customer failed with status %s: %s", response.status_code, response.text)
         raise HTTPException(
             status_code=response.status_code,
             detail=f"Failed to create customer: {response.text}",
         )
-    except requests.RequestException as e:
-        raise HTTPException(status_code=500, detail=f"Request error: {str(e)}")
+
+    try:
+        data = response.json()
+        customer_id = data["id"]
+        location_id = data["locations"][0]["id"]
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        logger.exception("Unexpected create customer response: %s", response.text)
+        raise HTTPException(
+            status_code=502,
+            detail="ServiceTitan returned an unexpected create customer response",
+        ) from e
+    return (customer_id, location_id)
 
 
 # Main API endpoint: https://developer.servicetitan.io/api-details/#api=tenant-dispatch-v2&operation=Capacity_GetList
@@ -80,7 +110,13 @@ async def get_available_slots(availabilityRequest: utils.getAvailableSlotsToolRe
     jobTypeId = availabilityRequest.args.jobTypeId
     
     # Calculate end datetime skipping weekends
-    start_datetime = datetime.strptime(start_time, "%Y-%m-%d %H:%M")
+    try:
+        start_datetime = datetime.strptime(start_time, "%Y-%m-%d %H:%M")
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid start_time '{start_time}'. Use 'YYYY-MM-DD HH:MM'.",
+        ) from e
     remaining_hours = 36  # 2160 minutes = 36 hours
     end_datetime = start_datetime
 
@@ -114,17 +150,24 @@ async def get_available_slots(availabilityRequest: utils.getAvailableSlotsToolRe
             "jobTypeId": jobTypeId,
             "skillBasedAvailability": True,
         }
-        response = requests.post(external_api_url, json=payload, headers=headers)
+        try:
+            response = requests.post(external_api_url, json=payload, headers=headers, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as e:
+            logger.exception("Capacity request to ServiceTitan failed")
+            raise HTTPException(status_code=502, detail=f"Request error: {e}") from e
 
         if response.status_code == 200:
-            data = response.json()
-            availabilities = data.get("availabilities")
-            print("Len of availabilities: ", len(availabilities))
+            try:
+                availabilities = response.json().get("availabilities") or []
+            except ValueError as e:
+                logger.exception("Capacity response was not valid JSON: %s", response.text)
+                raise HTTPException(
+                    status_code=502,
+                    detail="ServiceTitan returned a malformed capacity response",
+                ) from e
+            logger.info("Len of availabilities: %s", len(availabilities))
             for slot in availabilities:
-                print("start: ", slot["start"], "end: ", slot["end"])
-                print(slot)
-                if slot["isAvailable"]:
-                    print("slots are available")
+                if slot.get("isAvailable"):
                     # if previous_slot and previous_slot["endtime"] == interval["starttime"]:
                     #     # Extend the previous slot's end time
                     #     previous_slot["endtime"] = interval["endtime"]
@@ -132,14 +175,15 @@ async def get_available_slots(availabilityRequest: utils.getAvailableSlotsToolRe
                     # # Add a new slot
                     #     previous_slot = interval
                     available_slot = {
-                        "starttime": slot["start"],
-                        "endtime": slot["end"]
+                        "starttime": slot.get("start"),
+                        "endtime": slot.get("end"),
                     }
                     available_slots.append(available_slot)
                 # Ensure Service Length Fits:
                 # Filter out slots that don’t meet the required service duration (e.g., 30 minutes).
 
         else:
+            logger.error("Capacity call failed with status %s: %s", response.status_code, response.text)
             raise HTTPException(
                 status_code=response.status_code,
                 detail=f"External API call failed with status code {response.status_code}: {response.text}",
@@ -155,8 +199,14 @@ async def create_job(job_request: utils.jobCreateToolRequest):
     job_request = job_request.args
 
     # Convert EST to PST by adding 8 hours
-    start_time = datetime.strptime(job_request.jobStartTime, "%Y-%m-%d %H:%M") + timedelta(hours=8)
-    end_time = datetime.strptime(job_request.jobEndTime, "%Y-%m-%d %H:%M") + timedelta(hours=8)
+    try:
+        start_time = datetime.strptime(job_request.jobStartTime, "%Y-%m-%d %H:%M") + timedelta(hours=8)
+        end_time = datetime.strptime(job_request.jobEndTime, "%Y-%m-%d %H:%M") + timedelta(hours=8)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid jobStartTime or jobEndTime. Use 'YYYY-MM-DD HH:MM'.",
+        ) from e
     
     start_time_pst = start_time.strftime("%Y-%m-%d %H:%M")
     end_time_pst = end_time.strftime("%Y-%m-%d %H:%M")
@@ -170,8 +220,9 @@ async def create_job(job_request: utils.jobCreateToolRequest):
         "Content-Type": "application/json",
     }
 
+    customer_id, location_id = await create_customer(job_request.customer)
+
     try:
-        customer_id, location_id = await create_customer(job_request.customer)
         payload = {
             "customerId": customer_id,
             "locationId": location_id,
@@ -192,21 +243,15 @@ async def create_job(job_request: utils.jobCreateToolRequest):
             "scheduledTime": datetime.now().strftime("%H:%M"),
         }
         # return {"status": "Job request booked"}
-        response = requests.post(url, headers=headers, json=payload)
-        if response.status_code == 200:
-            return {"status": "Job request booked"}
-        else:
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=f"External API call failed with status code {response.status_code}: {response.text}",
-            )
-    except requests.exceptions.HTTPError as http_err:
+        response = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+    except requests.RequestException as e:
+        logger.exception("Create job request to ServiceTitan failed")
+        raise HTTPException(status_code=502, detail=f"Request error: {e}") from e
+
+    if response.status_code != 200:
+        logger.error("Create job failed with status %s: %s", response.status_code, response.text)
         raise HTTPException(
             status_code=response.status_code,
-            detail=f"HTTP error occurred: {http_err}",
+            detail=f"External API call failed with status code {response.status_code}: {response.text}",
         )
-    except Exception as err:
-        raise HTTPException(
-            status_code=500,
-            detail=f"An error occurred: {err}",
-        )
+    return {"status": "Job request booked"}
