@@ -27,7 +27,9 @@ def generate_intervals(start_time: str, end_time: str):
             start_dt = interval_end
         return intervals
     except ValueError as e:
-        raise HTTPException(status_code=400, detail="Invalid date format. Use 'YYYY-MM-DD HH:MM'.")
+        raise HTTPException(
+            status_code=400, detail=f"Invalid date format. Use 'YYYY-MM-DD HH:MM'. ({e})"
+        ) from e
 
 
 class Address(BaseModel):
