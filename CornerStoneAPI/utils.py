@@ -4,6 +4,17 @@ from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Optional, Any
 
 
+DATETIME_FORMAT = "%Y-%m-%d %H:%M"
+
+
+def parse_datetime(value: str) -> datetime:
+    return datetime.strptime(value, DATETIME_FORMAT)
+
+
+def format_datetime(value: datetime) -> str:
+    return value.strftime(DATETIME_FORMAT)
+
+
 class ToolRequest(BaseModel):
     event: Optional[str] = None
     data: Optional[Any] = None
@@ -14,15 +25,15 @@ class ToolRequest(BaseModel):
 def generate_intervals(start_time: str, end_time: str):
 
     try:
-        start_dt = datetime.strptime(start_time, "%Y-%m-%d %H:%M")
-        end_dt = datetime.strptime(end_time, "%Y-%m-%d %H:%M")
+        start_dt = parse_datetime(start_time)
+        end_dt = parse_datetime(end_time)
         intervals = []
         while start_dt < end_dt:
             interval_end = start_dt + timedelta(minutes=15)
             if interval_end > end_dt:
                 break
             intervals.append(
-                {"starttime": start_dt.strftime("%Y-%m-%d %H:%M"), "endtime": interval_end.strftime("%Y-%m-%d %H:%M")}
+                {"starttime": format_datetime(start_dt), "endtime": format_datetime(interval_end)}
             )
             start_dt = interval_end
         return intervals
@@ -61,11 +72,11 @@ class JobCreateRequest(BaseModel):
     # locationId: int
     jobTypeId: int = Field(default=1, description="ID of the job type")
     jobStartTime: str = Field(
-        default=(datetime.now() + timedelta(hours=5)).strftime("%Y-%m-%d %H:%M"),
+        default=format_datetime(datetime.now() + timedelta(hours=5)),
         description="Scheduled date in YYYY-MM-DD format",
     )
     jobEndTime: str = Field(
-        default=(datetime.now() + timedelta(hours=5, minutes=15)).strftime("%Y-%m-%d %H:%M"),
+        default=format_datetime(datetime.now() + timedelta(hours=5, minutes=15)),
         description="Scheduled date in YYYY-MM-DD format",
     )
     # scheduledDate: str = Field(
